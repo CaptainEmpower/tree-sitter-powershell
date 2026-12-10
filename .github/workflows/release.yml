@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: Commit to publish (full 40-char SHA, ancestor of main; defaults to main HEAD)
+        required: false
+        type: string
+      dry_run:
+        description: Package and verify without uploading
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.rev || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish-crates:
+    name: cargo publish (${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'dry run' || 'publish' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_REGISTRIES_CAPTAIN_INDEX: sparse+https://cargo.artify.monster/t/captain/
+      CARGO_REGISTRIES_CAPTAIN_CREDENTIAL_PROVIDER: cargo:token
+      CARGO_REGISTRY_DEFAULT: crates-io
+      CRATE: tree-sitter-powershell
+      IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify commit is an ancestor of main
+        env:
+          INPUT_REV: ${{ inputs.rev }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::dispatch from main, not $GITHUB_REF"; exit 1
+            fi
+            rev="${INPUT_REV:-$(git rev-parse HEAD)}"
+            if ! printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::rev must be a full 40-character SHA, got '$rev'"; exit 1
+            fi
+            if ! git merge-base --is-ancestor "$rev" origin/main; then
+              echo "::error::$rev is not an ancestor of main"; exit 1
+            fi
+            git checkout --quiet --detach "$rev"
+          else
+            rev="$GITHUB_SHA"
+            if ! git merge-base --is-ancestor "$rev" origin/main; then
+              echo "::error::$GITHUB_REF ($rev) is not an ancestor of main"; exit 1
+            fi
+          fi
+          echo "REV=$rev" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Mint read token for index checks
+        uses: ./.github/actions/artify-auth
+        with:
+          registry: cargo
+          access: read
+      - name: Skip version if already published
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --format-version 1 --no-deps | jq -er --arg c "$CRATE" '.packages[] | select(.name == $c) | .version')"
+          path="${CRATE:0:2}/${CRATE:2:2}/$CRATE"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if curl -sS --fail -H "Authorization: $CARGO_REGISTRIES_CAPTAIN_TOKEN" \
+              "https://cargo.artify.monster/t/captain/$path" 2>/dev/null \
+              | jq -e --arg v "$version" 'select(.vers == $v)' >/dev/null 2>&1; then
+            echo "$CRATE $version is already published; skipping"
+            echo "ALREADY=1" >> "$GITHUB_ENV"
+          else
+            echo "$CRATE $version to publish"
+          fi
+      - name: Dry-run package and verify
+        if: ${{ env.ALREADY != '1' && env.IS_DRY_RUN == 'true' }}
+        run: cargo publish -p "$CRATE" --registry captain --dry-run
+      - name: Mint write token (step output only)
+        id: write-token
+        if: ${{ env.ALREADY != '1' && env.IS_DRY_RUN != 'true' }}
+        uses: ./.github/actions/artify-auth
+        with:
+          registry: cargo
+          access: write
+          ttl-seconds: "600"
+      - name: Publish to captain registry
+        if: ${{ env.ALREADY != '1' && env.IS_DRY_RUN != 'true' }}
+        env:
+          CARGO_REGISTRIES_CAPTAIN_TOKEN: ${{ steps.write-token.outputs.token }}
+        run: cargo publish -p "$CRATE" --registry captain
+      - name: Report
+        run: echo "crate=$CRATE version=$VERSION rev=$REV already=${ALREADY:-0} dry_run=$IS_DRY_RUN"

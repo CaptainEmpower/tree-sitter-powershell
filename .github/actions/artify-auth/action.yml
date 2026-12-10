@@ -1,0 +1,82 @@
+name: Artify registry auth
+description: >
+  Exchange this job's GitHub OIDC identity for a short-lived Artify token on
+  cargo.artify.monster. `access: read` exports CARGO_REGISTRIES_CAPTAIN_TOKEN;
+  `access: write` exports nothing and returns it as the `token` output only.
+  The calling job needs `permissions: id-token: write`.
+
+inputs:
+  registry:
+    description: "Registry ecosystem (`cargo`)"
+    required: true
+  access:
+    description: "`read` (packages:read, exported) or `write` (packages:read + packages:write, output only)"
+    required: true
+  ttl-seconds:
+    description: Token lifetime in seconds.
+    required: false
+    default: "1800"
+outputs:
+  token:
+    description: The minted token, masked by the step after the mint. Consume directly only for `write`.
+    value: ${{ steps.mint.outputs.token }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      env:
+        ARTIFY_REGISTRY_KIND: ${{ inputs.registry }}
+        ARTIFY_ACCESS: ${{ inputs.access }}
+      run: |
+        set -euo pipefail
+        case "$ARTIFY_REGISTRY_KIND" in
+          cargo) var=CARGO_REGISTRIES_CAPTAIN_TOKEN ;;
+          *) echo "::error::artify-auth: registry must be 'cargo', got '$ARTIFY_REGISTRY_KIND'"; exit 1 ;;
+        esac
+        case "$ARTIFY_ACCESS" in
+          read) scope=packages:read ;;
+          write) scope="packages:read packages:write" ;;
+          *) echo "::error::artify-auth: access must be 'read' or 'write', got '$ARTIFY_ACCESS'"; exit 1 ;;
+        esac
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::artify-auth: no OIDC token endpoint in this job. It needs 'permissions: id-token: write'."
+          exit 1
+        fi
+        {
+          echo "url=https://$ARTIFY_REGISTRY_KIND.artify.monster"
+          echo "scope=$scope"
+          echo "var=$var"
+        } >> "$GITHUB_OUTPUT"
+    - id: mint
+      uses: CaptainEmpower/artify-action@f38b999796f7f440c54c6331ddd5f8a79bb2d053
+      with:
+        ecosystem: ${{ inputs.registry }}
+        registry-url: ${{ steps.plan.outputs.url }}
+        token-mode: exchange
+        scopes: ${{ steps.plan.outputs.scope }}
+        ttl-seconds: ${{ inputs.ttl-seconds }}
+        export: "false"
+    - shell: bash
+      env:
+        ARTIFY_MINTED_TOKEN: ${{ steps.mint.outputs.token }}
+        ARTIFY_URL: ${{ steps.plan.outputs.url }}
+        ARTIFY_SCOPE: ${{ steps.plan.outputs.scope }}
+        ARTIFY_TTL: ${{ inputs.ttl-seconds }}
+      run: |
+        set -euo pipefail
+        if [ -z "$ARTIFY_MINTED_TOKEN" ]; then
+          echo "::error::artify-auth: the exchange returned no token"
+          exit 1
+        fi
+        echo "::add-mask::$ARTIFY_MINTED_TOKEN"
+        echo "artify-auth: minted a token for $ARTIFY_URL, requested scopes '$ARTIFY_SCOPE', ttl ${ARTIFY_TTL}s"
+    - if: inputs.access == 'read'
+      shell: bash
+      env:
+        ARTIFY_VAR: ${{ steps.plan.outputs.var }}
+        ARTIFY_READ_TOKEN: ${{ steps.mint.outputs.token }}
+      run: |
+        set -euo pipefail
+        echo "$ARTIFY_VAR=$ARTIFY_READ_TOKEN" >> "$GITHUB_ENV"
+        echo "artify-auth: exported a packages:read token as $ARTIFY_VAR"
