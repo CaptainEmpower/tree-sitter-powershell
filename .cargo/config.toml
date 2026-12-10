@@ -1,0 +1,3 @@
+[registries.captain]
+index = "sparse+https://cargo.artify.monster/t/captain/"
+credential-provider = ["cargo:token"]

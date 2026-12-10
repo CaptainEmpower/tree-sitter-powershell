@@ -13,10 +13,10 @@ categories = ["parser-implementations", "parsing", "text-editors"]
 repository = "https://github.com/CaptainEmpower/tree-sitter-powershell"
 edition = "2021"
 autoexamples = false
-# Consumed as a git dependency pinned by commit, never through crates.io:
-# the crate name belongs to upstream there, and the tag-triggered publish
-# workflows inherited from upstream must not push this fork under it.
-publish = false
+# Published ONLY to the private Artify `captain` registry, never to crates.io:
+# the crate name belongs to upstream there, and `publish = ["captain"]` makes
+# cargo refuse any publish targeting crates.io.
+publish = ["captain"]
 
 build = "bindings/rust/build.rs"
 include = [
